@@ -27,6 +27,7 @@ import urllib.request
 import requests
 import tqdm
 
+import sys; sys.path = ["kubric"] + sys.path
 from kubric import file_io
 from kubric.kubric_typing import PathLike
 

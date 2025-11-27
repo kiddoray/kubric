@@ -91,13 +91,18 @@ def create_trimesh_from_obj(obj):
   tmesh = trimesh.Trimesh(vertices=vertices, faces=faces)
 
   if tmesh.is_empty:
-    raise ValueError("Mesh is empty!")
+    print(f"[WARN] Mesh for object '{obj.name}' is empty. Skipping this object.")
+    return None
   if not tmesh.is_watertight:
-    raise ValueError("Mesh is not watertight (has holes)!")
+    print(f"[WARN] Mesh for object '{obj.name}' is not watertight (has holes). Skipping this object.")
+    return None
   if not tmesh.is_winding_consistent:
-    raise ValueError("Mesh is not winding consistent!")
-  if tmesh.body_count() > 1:
-    raise ValueError("Mesh consists of more than one connected component (bodies)!")
+    print(f"[WARN] Mesh for object '{obj.name}' has inconsistent winding. Skipping this object.")
+    return None
+  # body_count is an integer property (not a method) in trimesh
+  if tmesh.body_count > 1:
+    print(f"[WARN] Mesh for object '{obj.name}' has multiple connected components (bodies={tmesh.body_count}). Skipping this object.")
+    return None
 
   return tmesh
 
@@ -218,10 +223,16 @@ def kubricify(output_folder, obj=None, density=None, friction=None):
     print("Converting and validating...")
     # first convert to trimesh just for computing center of mass
     tmesh = create_trimesh_from_obj(obj)
+    if tmesh is None:
+      print(f"[WARN] Skipping kubricify for '{obj.name}' due to invalid mesh.")
+      return None
     # center the mesh around its center of mass (i.e. ensure center-of-mass = [0,0,0])
     center_mesh_around(obj, tmesh.center_mass)
     # re-convert to trimesh for computing the properties
     tmesh = create_trimesh_from_obj(obj)
+    if tmesh is None:
+      print(f"[WARN] Mesh for '{obj.name}' became invalid after centering. Skipping this object.")
+      return None
     print("Computing properties...")
     properties = get_object_properties(obj, density=density, friction=friction, tmesh=tmesh)
 
@@ -235,7 +246,8 @@ def kubricify(output_folder, obj=None, density=None, friction=None):
     urdf_path = save_urdf(output_path, properties)
     vis_path = save_visual_geometry(obj, output_path)
 
-    if tmesh.is_convex():
+    # is_convex is a boolean property in trimesh
+    if tmesh.is_convex:
       coll_path = save_collision_geometry(obj, output_path)
     else:
       print("Creating collision geometry...")
@@ -311,3 +323,97 @@ def export_collection(collection_name, output_folder):
 
   with open(output_folder / "manifest.json", "w", encoding="utf-8") as f:
     json.dump(details_list, f, indent=4, sort_keys=True)
+
+def convert_objs_to_kubric(obj_paths, output_folder, default_density=1.0, default_friction=0.5):
+  """
+  Convert one or multiple .obj files into Kubric-compatible assets (tar.gz each).
+
+  For each OBJ file, this will:
+  - Import the geometry into Blender
+  - Optionally set custom properties Density/Friction if not present
+  - Run kubricify() to center by center-of-mass, compute mass/inertia, and export:
+      visual_geometry.obj, collision_geometry.obj (convex if needed), object.urdf, data.json
+  - Pack the asset directory into <name>.tar.gz and remove the temporary directory
+
+  Args:
+    obj_paths: list[str | pathlib.Path] of paths to .obj files
+    output_folder: destination directory for generated tarballs and manifest.json
+    default_density: used if the imported object/material doesn't specify Density
+    default_friction: used if the imported object/material doesn't specify Friction
+
+  Returns:
+    List[dict]: properties dict for each converted object (as produced by kubricify)
+  """
+  output_folder = pathlib.Path(output_folder)
+  output_folder.mkdir(parents=True, exist_ok=True)
+
+  # Create a temporary collection to hold imported objects
+  tmp_coll = bpy.data.collections.new("KUBRIC_IMPORT_TMP")
+  bpy.context.scene.collection.children.link(tmp_coll)
+
+  results = []
+  try:
+    for path in map(pathlib.Path, obj_paths):
+      if not path.exists():
+        print(f"[WARN] OBJ not found: {path}")
+        continue
+
+      print(f"Importing OBJ: {path}")
+      # Track objects before import
+      pre_objs = set(bpy.data.objects)
+
+      # Import; align axes to match the export we use elsewhere (Y forward, Z up)
+      bpy.ops.import_scene.obj(
+          filepath=str(path), axis_forward='Y', axis_up='Z',
+          use_split_objects=True, use_groups_as_vgroups=False,
+          use_image_search=True)
+
+      post_objs = set(bpy.data.objects)
+      imported = [o for o in (post_objs - pre_objs) if o.type == 'MESH']
+      if not imported:
+        print(f"[WARN] No mesh objects imported from {path}")
+        continue
+
+      # Link imported meshes into the temp collection for easier cleanup
+      for obj in imported:
+        if tmp_coll not in obj.users_collection:
+          tmp_coll.objects.link(obj)
+
+      # Convert each imported mesh to Kubric asset
+      for obj in imported:
+        # Provide default physical properties if missing
+        try:
+          if 'Density' not in obj:
+            obj['Density'] = float(default_density)
+          if 'Friction' not in obj:
+            obj['Friction'] = float(default_friction)
+        except Exception:
+          # Some object types/materials may not allow custom properties; ignore
+          pass
+
+        props = kubricify(output_folder, obj)
+        if props is not None:
+          results.append(props)
+
+        # Remove object from scene to keep it clean
+        try:
+          bpy.data.objects.remove(obj, do_unlink=True)
+        except Exception:
+          pass
+
+    # Write a manifest for all converted assets
+    manifest_path = output_folder / "manifest.json"
+    try:
+      with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=4, sort_keys=True)
+    except Exception as e:
+      print(f"[WARN] Failed to write manifest.json: {e}")
+
+  finally:
+    # Cleanup temp collection
+    try:
+      bpy.data.collections.remove(tmp_coll)
+    except Exception:
+      pass
+
+  return results

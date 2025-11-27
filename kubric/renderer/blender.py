@@ -104,7 +104,10 @@ class Blender(core.View):
     self.blender_scene = bpy.context.scene
 
     # the ray-tracing engine is set here because it affects the availability of some features
-    bpy.context.scene.render.engine = "CYCLES"
+    # bpy.context.scene.render.engine = "CYCLES"
+    # bpy.context.scene.render.engine = 'BLENDER_EEVEE'
+    bpy.context.scene.render.engine = "BLENDER_EEVEE_NEXT"
+
     self.use_gpu = os.getenv("KUBRIC_USE_GPU", "False").lower() in ("true", "1", "t")
 
     blender_utils.activate_render_passes(normal=True, optical_flow=True, segmentation=True, uv=True)
@@ -195,15 +198,71 @@ class Blender(core.View):
   def use_gpu(self) -> bool:
     return self.blender_scene.cycles.device == "GPU"
 
+  # @use_gpu.setter
+  # def use_gpu(self, value: bool):
+  #   self.blender_scene.cycles.device = "GPU" if value else "CPU"
+  #   if value:
+  #     # call get_devices() to let Blender detect GPU devices
+  #     bpy.context.preferences.addons["cycles"].preferences.get_devices()
+  #     devices_used = [d.name for d in bpy.context.preferences.addons["cycles"].preferences.devices
+  #                     if d.use]
+  #     logger.info("Using the following GPU Device(s): %s", devices_used)
+  
+  # @use_gpu.setter
+  # def use_gpu(self, value: bool):
+  #   self.blender_scene.cycles.device = "GPU" if value else "CPU"
+  #   if value:
+  #     preferences = bpy.context.preferences
+  #     cycles_preferences = preferences.addons['cycles'].preferences
+  #     cycles_preferences.get_devices()
+
+  #     cycles_preferences.compute_device_type = 'OPTIX'
+  #     for device in cycles_preferences.devices:
+  #       logger.info(f"Recognized device: name={device.name}, type={device.type}, use={device.use}")
+  #       if device.type == 'OPTIX':
+  #         logger.info(f"Activating OPTIX device: {device.name}")
+  #         device.use = True
+
   @use_gpu.setter
   def use_gpu(self, value: bool):
     self.blender_scene.cycles.device = "GPU" if value else "CPU"
     if value:
-      # call get_devices() to let Blender detect GPU devices
-      bpy.context.preferences.addons["cycles"].preferences.get_devices()
-      devices_used = [d.name for d in bpy.context.preferences.addons["cycles"].preferences.devices
-                      if d.use]
-      logger.info("Using the following GPU Device(s): %s", devices_used)
+      preferences = bpy.context.preferences
+      cycles_preferences = preferences.addons['cycles'].preferences
+      
+      # First try OPTIX
+      cycles_preferences.compute_device_type = 'OPTIX'
+      cycles_preferences.get_devices()
+      
+      found_device = False
+      # Check if we have any OPTIX devices first
+      has_optix = any(d.type == 'OPTIX' for d in cycles_preferences.devices)
+
+      if has_optix:
+        for device in cycles_preferences.devices:
+          if device.type == 'OPTIX':
+            logger.info(f"Activating OPTIX device: {device.name}")
+            device.use = True
+            found_device = True
+          else:
+            # disable non-OPTIX devices
+            device.use = False
+      
+      # Fallback to CUDA if OPTIX not found
+      if not found_device:
+        logger.warning("No OPTIX devices found. Falling back to CUDA.")
+        cycles_preferences.compute_device_type = 'CUDA'
+        cycles_preferences.get_devices()
+        for device in cycles_preferences.devices:
+          if device.type == 'CUDA':
+            logger.info(f"Activating CUDA device: {device.name}")
+            device.use = True
+            found_device = True
+          else:
+            device.use = False
+            
+      if not found_device:
+        logger.warning("No GPU devices found (OPTIX/CUDA).")
 
   def set_exr_output_path(self, path_prefix: Optional[PathLike]):
     """Set the target path prefix for EXR output.
