@@ -34,6 +34,7 @@ import tqdm
 import trimesh as tm
 import trimesh.exchange.obj as tri_obj
 
+import sys; sys.path = ["kubric"] + sys.path
 from kubric import file_io
 from kubric import redirect_io
 from kubric.kubric_typing import PathLike

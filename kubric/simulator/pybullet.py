@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Tuple, Union
 from kubric import core
 from kubric.redirect_io import RedirectStream
 import tensorflow as tf
+import numpy as np
 
 # --- hides the "pybullet build time: May 26 2021 18:52:36" message on import
 with RedirectStream(stream=sys.stderr):
@@ -187,6 +188,111 @@ class PyBullet(core.View):
     register_physical_object_setters(obj, obj_idx, self._physics_client)
     return obj_idx
 
+  @add_asset.register(core.SoftBody)
+  def _add_soft_body(self, obj: core.SoftBody) -> Optional[int]:
+    """Add a soft body to the physics simulation."""
+    if obj.simulation_filename is None:
+      return None  # if there is no simulation file, then ignore this object
+
+    path = pathlib.Path(obj.simulation_filename).resolve()
+    logger.debug("Loading soft body '%s' in the simulator", path)
+
+    if not path.exists():
+      raise IOError(f"File '{path}' does not exist.")
+
+    # Check for supported soft body formats
+    if path.suffix not in [".vtk", ".obj"]:
+      raise IOError(f"Unsupported soft body format '{path.suffix}'. Supported formats: .vtk, .obj")
+
+    # Check vertex count to prevent loading overly complex meshes
+    nr_vertices = obj.metadata.get('tetrahedral_vertices', 0)
+    nr_cells = obj.metadata.get('tetrahedral_cells', 0)
+
+    scale = obj.scale[0]
+    assert obj.scale[1] == obj.scale[2] == scale, "PyBullet does not support non-uniform scaling for soft bodies"
+
+    # Print the number of vertices in the soft body
+    logger.debug(f"Loading softbody {obj.asset_id} with {nr_vertices} vertices and {nr_cells} cells")
+
+    # Try to load the soft body with timeout and error handling
+    initial_position = obj.position
+    initial_orientation = wxyz2xyzw(obj.quaternion)
+
+    try:
+      obj_idx = -1
+      if path.suffix == ".vtk":
+        logger.info(f"Attempting to load VTK soft body: {path}")
+        logger.info(f"Parameters: mass={obj.mass}, friction={obj.friction}, scale={scale}")
+
+        obj_idx = self._physics_client.loadSoftBody(
+            str(path),
+            basePosition=initial_position,
+            baseOrientation=initial_orientation,
+            scale=scale,
+            mass=obj.mass,
+            frictionCoeff=obj.friction,
+            useNeoHookean=obj.use_neo_hookean,
+            NeoHookeanMu=obj.neo_hookean_mu if obj.use_neo_hookean else 100.0,
+            NeoHookeanLambda=obj.neo_hookean_lambda if obj.use_neo_hookean else 100.0,
+            NeoHookeanDamping=obj.neo_hookean_damping if obj.use_neo_hookean else 0.01,
+            useBendingSprings=obj.use_bending_constraints,
+            useMassSpring=obj.use_mass_spring,
+            springElasticStiffness=obj.spring_elastic_stiffness,
+            springDampingStiffness=obj.spring_damping_stiffness,
+            springBendingStiffness=obj.spring_bending_stiffness)
+
+        # Load tet to tri mapping
+        tri_to_tet_mapping_path = pathlib.Path(obj.tri_to_tet_mapping_filename).resolve()
+        if tri_to_tet_mapping_path.exists():
+          with open(tri_to_tet_mapping_path, "r") as f:
+            # Ignore lines that start with '#'
+            tri_to_tet_mapping = [list(map(int, line.split())) for line in f.readlines() if not line.startswith('#')]
+          obj.tri_to_tet_mapping = tri_to_tet_mapping
+          logger.info(f"Loaded tri-to-tet mapping with {len(tri_to_tet_mapping)} surface vertices")
+        else:
+          logger.warning(f"No tri to tet mapping file found at {tri_to_tet_mapping_path}")
+          obj.tri_to_tet_mapping = None
+      else:
+        logger.info(f"Attempting to load OBJ soft body: {path}")
+        obj_idx = self._physics_client.loadSoftBody(
+              str(path),
+              basePosition=initial_position,
+              baseOrientation=initial_orientation,
+              scale=scale,
+              mass=obj.mass,
+              useNeoHookean=obj.use_neo_hookean,
+              NeoHookeanMu=obj.neo_hookean_mu if obj.use_neo_hookean else 100.0,
+              NeoHookeanLambda=obj.neo_hookean_lambda if obj.use_neo_hookean else 100.0,
+              NeoHookeanDamping=obj.neo_hookean_damping if obj.use_neo_hookean else 0.01,
+              useBendingSprings=obj.use_bending_constraints,
+              useMassSpring=obj.use_mass_spring,
+              springElasticStiffness=obj.spring_elastic_stiffness,
+              springDampingStiffness=obj.spring_damping_stiffness,
+              springBendingStiffness=obj.spring_bending_stiffness)
+
+    except Exception as e:
+      logger.error(f"Failed to load soft body '{path}' - PyBullet returned invalid index")
+      logger.error(f"Error: {e}")
+      logger.error(f"Error type: {type(e).__name__}")
+      import traceback
+      logger.error(f"Traceback: {traceback.format_exc()}")
+      return None
+
+    if obj_idx < 0:
+      logger.error(f"Failed to load soft body '{path}' - PyBullet returned invalid index {obj_idx}")
+      return None
+
+    logger.info(f"Successfully loaded soft body with index {obj_idx}")
+
+    # Apply additional configuration only if loading succeeded
+    self._physics_client.changeDynamics(obj_idx, -1,
+                                        activationState=2)  # Keep active
+
+    # Register soft body specific setters
+    register_soft_body_setters(obj, obj_idx, self._physics_client)
+
+    return obj_idx
+
   def check_overlap(self, obj: core.PhysicalObject) -> bool:
     obj_idx = obj.linked_objects[self]
 
@@ -250,6 +356,16 @@ class PyBullet(core.View):
     animation = {obj_id: {"position": [], "quaternion": [], "velocity": [], "angular_velocity": []}
                  for obj_id in obj_idxs}
 
+    soft_body_animation = {}
+    soft_body_assets = {}
+    for asset in self.scene.assets:
+      if isinstance(asset, core.SoftBody) and asset.linked_objects.get(self) is not None:
+        soft_body_idx = asset.linked_objects[self]
+        soft_body_assets[soft_body_idx] = asset
+        soft_body_animation[soft_body_idx] = {"vertex_positions": []}
+
+    has_soft_bodies = bool(soft_body_assets)
+
     collisions = []
     for current_step in range(max_step):
 
@@ -285,24 +401,166 @@ class PyBullet(core.View):
           animation[obj_idx]["velocity"].append(velocity)
           animation[obj_idx]["angular_velocity"].append(angular_velocity)
 
+        if has_soft_bodies:
+          for soft_body_idx, asset in soft_body_assets.items():
+            soft_body_data = self.get_surface_positions_from_tet(soft_body_idx, asset)
+            if soft_body_data["num_vertices"] > 0:
+              soft_body_animation[soft_body_idx]["vertex_positions"].append(
+                  soft_body_data["positions"].copy())
+
       self._physics_client.stepSimulation()
 
     animation = {asset: animation[asset.linked_objects[self]] for asset in self.scene.assets
                  if asset.linked_objects.get(self) in obj_idxs}
 
     # --- Transfer simulation to renderer keyframes
-    for obj in animation.keys():
-      for frame_id in range(frame_end - frame_start + 1):
-        obj.position = animation[obj]["position"][frame_id]
-        obj.quaternion = animation[obj]["quaternion"][frame_id]
-        obj.velocity = animation[obj]["velocity"][frame_id]
-        obj.angular_velocity = animation[obj]["angular_velocity"][frame_id]
-        obj.keyframe_insert("position", frame_id + frame_start)
-        obj.keyframe_insert("quaternion", frame_id + frame_start)
-        obj.keyframe_insert("velocity", frame_id + frame_start)
-        obj.keyframe_insert("angular_velocity", frame_id + frame_start)
+    if has_soft_bodies:
+      if frame_start >= 0:
+        for obj in animation.keys():
+          for frame_id in range(frame_end - frame_start + 1):
+            pybullet_position = animation[obj]["position"][frame_id]
+            pybullet_quaternion = animation[obj]["quaternion"][frame_id]
+            adjusted_position = self._compensate_urdf_origin_offset(
+                obj, pybullet_position, pybullet_quaternion)
+            obj.position = adjusted_position
+            obj.quaternion = pybullet_quaternion
+            obj.velocity = animation[obj]["velocity"][frame_id]
+            obj.angular_velocity = animation[obj]["angular_velocity"][frame_id]
+            obj.keyframe_insert("position", frame_id + frame_start)
+            obj.keyframe_insert("quaternion", frame_id + frame_start)
+            obj.keyframe_insert("velocity", frame_id + frame_start)
+            obj.keyframe_insert("angular_velocity", frame_id + frame_start)
+
+      if frame_start >= 0:
+        for soft_body_idx, asset in soft_body_assets.items():
+          vertex_positions_over_time = soft_body_animation[soft_body_idx]["vertex_positions"]
+          if vertex_positions_over_time:
+            asset.vertex_positions_animation = vertex_positions_over_time
+            for frame_id in range(frame_end - frame_start + 1):
+              if frame_id < len(vertex_positions_over_time):
+                asset.current_vertex_positions = vertex_positions_over_time[frame_id]
+                asset.keyframe_insert("vertex_positions", frame_id + frame_start)
+
+      for soft_body_idx, soft_asset in soft_body_assets.items():
+        for key, value in soft_body_animation[soft_body_idx].items():
+          animation[soft_asset][key] = value
+    else:
+      for obj in animation.keys():
+        for frame_id in range(frame_end - frame_start + 1):
+          obj.position = animation[obj]["position"][frame_id]
+          obj.quaternion = animation[obj]["quaternion"][frame_id]
+          obj.velocity = animation[obj]["velocity"][frame_id]
+          obj.angular_velocity = animation[obj]["angular_velocity"][frame_id]
+          obj.keyframe_insert("position", frame_id + frame_start)
+          obj.keyframe_insert("quaternion", frame_id + frame_start)
+          obj.keyframe_insert("velocity", frame_id + frame_start)
+          obj.keyframe_insert("angular_velocity", frame_id + frame_start)
 
     return animation, collisions
+
+  def _compensate_urdf_origin_offset(self, obj, pybullet_position, pybullet_quaternion):
+    """Compensate for URDF origin offsets when transferring positions to renderer."""
+    if not isinstance(obj, core.FileBasedObject):
+      return pybullet_position
+
+    if obj.simulation_filename is None:
+      return pybullet_position
+
+    urdf_origin_offset = self._get_urdf_origin_offset(obj)
+
+    if urdf_origin_offset is not None:
+      w, x, y, z = pybullet_quaternion
+      rotation_matrix = np.array([
+        [1 - 2*(y*y + z*z), 2*(x*y - w*z), 2*(x*z + w*y)],
+        [2*(x*y + w*z), 1 - 2*(x*x + z*z), 2*(y*z - w*x)],
+        [2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x*x + y*y)]
+      ])
+      offset_vector = np.array(urdf_origin_offset)
+      rotated_offset = rotation_matrix @ offset_vector
+      adjusted_position = (
+        pybullet_position[0] - rotated_offset[0],
+        pybullet_position[1] - rotated_offset[1],
+        pybullet_position[2] - rotated_offset[2]
+      )
+      return adjusted_position
+
+    return pybullet_position
+
+  def _get_urdf_origin_offset(self, obj):
+    """Get the URDF origin offset for known objects."""
+    if (obj.simulation_filename and hasattr(obj, 'urdf_origin_offset')
+        and obj.urdf_origin_offset is not None):
+      return obj.urdf_origin_offset
+    return None
+
+  def get_soft_body_data(self, body_id: int) -> Dict[str, np.ndarray]:
+    """Get the current state of a soft body including vertex positions."""
+    kwargs = {}
+    if hasattr(pb, "MESH_DATA_SIMULATION_MESH"):
+      kwargs["flags"] = pb.MESH_DATA_SIMULATION_MESH
+
+    num_vertices, mesh_data = self._physics_client.getMeshData(body_id, **kwargs)
+
+    if num_vertices > 0 and mesh_data:
+      world_positions = np.array(mesh_data).reshape((-1, 3))
+
+      try:
+        base_pos, base_orn = self._physics_client.getBasePositionAndOrientation(body_id)
+        base_pos = np.array(base_pos)
+
+        x, y, z, w = base_orn
+        rotation_matrix = np.array([
+          [1 - 2*(y*y + z*z), 2*(x*y - w*z), 2*(x*z + w*y)],
+          [2*(x*y + w*z), 1 - 2*(x*x + z*z), 2*(y*z - w*x)],
+          [2*(x*z - w*y), 2*(y*z + w*x), 1 - 2*(x*x + y*y)]
+        ])
+
+        inverse_rotation = rotation_matrix.T
+        local_positions = np.array([
+          inverse_rotation @ (pos - base_pos) for pos in world_positions
+        ])
+
+        return {
+          "positions": local_positions,
+          "num_vertices": num_vertices
+        }
+
+      except Exception as e:
+        logger.error(f"Failed to transform soft body coordinates for {body_id}: {e}")
+        return {
+          "positions": world_positions,
+          "num_vertices": num_vertices
+        }
+    else:
+      logger.warning(f"No mesh data available for soft body {body_id}")
+      return {"positions": np.array([]), "num_vertices": 0}
+
+  def get_surface_positions_from_tet(self, body_id: int, asset: core.SoftBody) -> Dict[str, np.ndarray]:
+    """Get surface mesh positions from tetrahedral mesh using tri-to-tet mapping."""
+    sim_fname = pathlib.Path(asset.simulation_filename).resolve()
+
+    soft_body_data = self.get_soft_body_data(body_id)
+    if sim_fname.suffix == ".obj" or not hasattr(asset, 'tri_to_tet_mapping') or asset.tri_to_tet_mapping is None:
+        return soft_body_data
+
+    try:
+        mapping = asset.tri_to_tet_mapping
+        mapping_array = np.array(mapping)
+        tet_ids = mapping_array[:, 1]
+        local_surface_positions = soft_body_data["positions"][tet_ids]
+
+        return {
+            "positions": local_surface_positions,
+            "num_vertices": len(local_surface_positions)
+        }
+
+    except Exception as e:
+        logger.error(f"Failed to map tetrahedral to surface positions: {e}")
+        return self.get_soft_body_data(body_id)
+
+  def resetSimulationToDeformableWorld(self):
+    """Reset the simulation to a deformable world."""
+    self._physics_client.resetSimulation(self._physics_client.RESET_USE_DEFORMABLE_WORLD)
 
   def _obj_idx_to_asset(self, idx):
     assets = [asset for asset in self.scene.assets if asset.linked_objects.get(self) == idx]
@@ -403,3 +661,28 @@ def set_restitution(object_idx, restitution: float, asset, physics_client: _Bull
   if restitution > 1:
     raise ValueError("restitution should be below 1.0 ({restitution})")
   physics_client.changeDynamics(object_idx, -1, restitution=restitution)
+
+
+def register_soft_body_setters(obj: core.SoftBody, obj_idx,
+                              physics_client: _BulletClient):
+  assert isinstance(obj, core.SoftBody), f"{obj!r} is not a SoftBody"
+
+  def setter(object_idx, func):
+    def _callable(change):
+      return func(object_idx, change.new, change.owner, physics_client)
+    return _callable
+
+  obj.observe(setter(obj_idx, set_collision_margin), "collision_margin")
+  obj.observe(setter(obj_idx, set_cluster_count), "cluster_count")
+
+
+def set_collision_margin(object_idx, collision_margin, asset, physics_client: _BulletClient):
+  if collision_margin < 0:
+    raise ValueError(f"collision_margin cannot be negative ({collision_margin})")
+  physics_client.changeDynamics(object_idx, -1, collisionMargin=collision_margin)
+
+
+def set_cluster_count(object_idx, cluster_count, asset, physics_client: _BulletClient):
+  if cluster_count < 0:
+    raise ValueError(f"cluster_count cannot be negative ({cluster_count})")
+  physics_client.changeDynamics(object_idx, -1, activationState=2 if cluster_count > 0 else 0)

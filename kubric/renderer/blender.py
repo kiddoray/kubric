@@ -105,8 +105,7 @@ class Blender(core.View):
 
     # the ray-tracing engine is set here because it affects the availability of some features
     # bpy.context.scene.render.engine = "CYCLES"
-    # bpy.context.scene.render.engine = 'BLENDER_EEVEE'
-    bpy.context.scene.render.engine = "BLENDER_EEVEE_NEXT"
+    bpy.context.scene.render.engine = 'BLENDER_EEVEE'
 
     self.use_gpu = os.getenv("KUBRIC_USE_GPU", "False").lower() in ("true", "1", "t")
 
@@ -337,6 +336,7 @@ class Blender(core.View):
         - "normal": shape = (nr_frames, height, width, 3) (uint16)
     """
     logger.info("Using scratch rendering folder: '%s'", self.scratch_dir)
+    self.update_soft_body_animations()
     if not ignore_missing_textures:
       self._check_missing_textures()
     self.set_exr_output_path(self.scratch_dir / "exr" / "frame_")
@@ -569,6 +569,53 @@ class Blender(core.View):
                                 converter=self._convert_to_blender_object), "material")
     obj.observe(AttributeSetter(blender_obj, "scale"), "scale")
     obj.observe(KeyframeSetter(blender_obj, "scale"), "scale", type="keyframe")
+    return blender_obj
+
+  @add_asset.register(core.SoftBody)
+  @blender_utils.prepare_blender_object
+  def _add_asset(self, obj: core.SoftBody):
+    """Add a soft body to the Blender scene with deformation support."""
+    if obj.render_filename is None:
+      return None  # if there is no render file, then ignore this object
+
+    _, _, extension = obj.render_filename.rpartition(".")
+    with RedirectStream(stream=sys.stdout, disabled=self.verbose):
+      with io.StringIO() as fstdout:
+        with redirect_stdout(fstdout):
+          if extension == "obj":
+            bpy.ops.import_scene.obj(filepath=obj.render_filename,
+                                    use_split_objects=False,
+                                    **obj.render_import_kwargs)
+          elif extension in ["glb", "gltf"]:
+            bpy.ops.import_scene.gltf(filepath=obj.render_filename,
+                                      **obj.render_import_kwargs)
+          else:
+            raise ValueError(f"Unsupported file format for soft body: {extension}")
+
+    assert len(bpy.context.selected_objects) == 1
+    blender_obj = bpy.context.selected_objects[0]
+
+    if hasattr(blender_obj.data, 'vertices'):
+      original_positions = np.array([v.co for v in blender_obj.data.vertices])
+      obj._original_vertex_positions = original_positions
+      obj._vertex_count = len(original_positions)
+      logger.info(f"Soft body {obj.uid} has {obj._vertex_count} vertices")
+
+      if len(original_positions) > 0:
+        min_coords = np.min(original_positions, axis=0)
+        max_coords = np.max(original_positions, axis=0)
+        obj.bounds = (tuple(min_coords), tuple(max_coords))
+
+    register_object3d_setters(obj, blender_obj)
+    obj.observe(AttributeSetter(blender_obj, "active_material",
+                                converter=self._convert_to_blender_object), "material")
+    obj.observe(AttributeSetter(blender_obj, "scale"), "scale")
+    obj.observe(KeyframeSetter(blender_obj, "scale"), "scale", type="keyframe")
+
+    obj.observe(self._create_vertex_position_setter(blender_obj), "vertex_positions")
+    obj.observe(self._create_vertex_position_keyframe_setter(blender_obj),
+                "vertex_positions", type="keyframe")
+
     return blender_obj
 
   @add_asset.register(core.DirectionalLight)
@@ -838,6 +885,90 @@ class Blender(core.View):
 
   def _convert_to_blender_object(self, asset: core.Asset):
     return asset.linked_objects[self]
+
+  def _create_vertex_position_setter(self, blender_obj):
+    """Create a setter function for updating vertex positions."""
+    def vertex_position_setter(change):
+      new_positions = change.new
+      if new_positions is not None and len(new_positions) > 0:
+        self._update_mesh_vertices(blender_obj, new_positions)
+    return vertex_position_setter
+
+  def _create_vertex_position_keyframe_setter(self, blender_obj):
+    """Create a keyframe setter for vertex positions."""
+    def vertex_keyframe_setter(change):
+      new_positions = getattr(change.owner, 'current_vertex_positions', None)
+      if new_positions is not None and len(new_positions) > 0:
+        self._create_shape_key_for_frame(blender_obj, new_positions, change.frame)
+    return vertex_keyframe_setter
+
+  def _update_mesh_vertices(self, blender_obj, new_positions):
+    """Update the mesh vertices with new positions (local coordinates)."""
+    mesh = blender_obj.data
+    if len(new_positions) != len(mesh.vertices):
+      logger.warning(f"Vertex count mismatch: expected {len(mesh.vertices)}, got {len(new_positions)}")
+      min_count = min(len(new_positions), len(mesh.vertices))
+      if min_count == 0:
+        return
+    else:
+      min_count = len(mesh.vertices)
+
+    bpy.context.view_layer.objects.active = blender_obj
+    bpy.ops.object.mode_set(mode='EDIT')
+
+    for i in range(min_count):
+      mesh.vertices[i].co = new_positions[i]
+
+    bpy.ops.object.mode_set(mode='OBJECT')
+    mesh.update()
+
+  def _create_shape_key_for_frame(self, blender_obj, vertex_positions, frame):
+    """Create a shape key for the given frame with deformed vertex positions."""
+    mesh = blender_obj.data
+
+    if not mesh.shape_keys:
+      blender_obj.shape_key_add(name="Basis", from_mix=False)
+
+    shape_key_name = f"Frame_{frame:04d}"
+    shape_key = blender_obj.shape_key_add(name=shape_key_name, from_mix=False)
+
+    update_count = min(len(vertex_positions), len(shape_key.data))
+    for i in range(update_count):
+      shape_key.data[i].co = vertex_positions[i]
+
+    shape_key.value = 1.0
+    shape_key.keyframe_insert(data_path="value", frame=frame)
+
+    if frame > 0:
+      shape_key.value = 0.0
+      shape_key.keyframe_insert(data_path="value", frame=frame - 1)
+
+    shape_key.value = 0.0
+    shape_key.keyframe_insert(data_path="value", frame=frame + 1)
+
+  def _setup_soft_body_animation(self, blender_obj, obj):
+    """Setup animation for soft body using vertex positions stored during simulation."""
+    if not hasattr(obj, 'vertex_positions_animation'):
+      return
+
+    vertex_animation = obj.vertex_positions_animation
+    frame_start = self.scene.frame_start
+
+    mesh = blender_obj.data
+    if mesh.shape_keys:
+      for key in reversed(mesh.shape_keys.key_blocks[1:]):
+        blender_obj.shape_key_remove(key)
+
+    for frame_idx, vertex_positions in enumerate(vertex_animation):
+      frame_number = frame_start + frame_idx
+      self._create_shape_key_for_frame(blender_obj, vertex_positions, frame_number)
+
+  def update_soft_body_animations(self):
+    """Update all soft body animations after physics simulation is complete."""
+    for asset in self.scene.assets:
+      if isinstance(asset, core.SoftBody) and asset.linked_objects.get(self) is not None:
+        blender_obj = asset.linked_objects[self]
+        self._setup_soft_body_animation(blender_obj, asset)
 
 
 class AttributeSetter:
